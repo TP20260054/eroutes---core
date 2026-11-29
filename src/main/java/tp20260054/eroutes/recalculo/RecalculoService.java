@@ -126,9 +126,13 @@ public class RecalculoService {
                         "Navegación " + navegacionId + " no encontrada o no accesible"));
 
         boolean desvioAlcanzado;
+        GeoRuta.ProyeccionRuta proyeccion;
         synchronized (sesion) {
             desvioAlcanzado = detectorDesvio.procesar(
                     sesion.estadoDesvio(), lat, lng);
+            double[][] pts = GeoRuta.polilínea(sesion.aristasRuta());
+            proyeccion = GeoRuta.proyectar(lat, lng, pts,
+                    sesion.estadoDesvio().indicePunto());
         }
 
         // ----- Paso 2: snapshot de eventos y aledaños -----
@@ -144,13 +148,15 @@ public class RecalculoService {
                 desvioAlcanzado, eventoRelevante != null);
 
         if (disparador == null) {
-            return ResultadoPosicion.soloAledanos(aledanos);
+            return ResultadoPosicion.soloAledanosConProgreso(aledanos,
+                    proyeccion.distanciaM(), proyeccion.distanciaM() > props.umbralDesvioM());
         }
 
         // Antirrebote (D12)
         int bitmaskActual = bitmask(disparador);
         if (estaEnCooldown(sesion, bitmaskActual)) {
-            return ResultadoPosicion.soloAledanos(aledanos);
+            return ResultadoPosicion.soloAledanosConProgreso(aledanos,
+                    proyeccion.distanciaM(), proyeccion.distanciaM() > props.umbralDesvioM());
         }
 
         // ----- Paso 4: construir EstadoRecalculo y decidir -----
@@ -175,7 +181,8 @@ public class RecalculoService {
 
         sesion.registrarDecision(bitmaskActual);
 
-        return ejecutarYRegistrar(sesion, snapshot, aledanos, estado, decision, lat, lng, tInicio);
+        return ejecutarYRegistrar(sesion, snapshot, aledanos, estado, decision, lat, lng, tInicio,
+                proyeccion.distanciaM(), proyeccion.distanciaM() > props.umbralDesvioM());
     }
 
     /**
@@ -196,8 +203,11 @@ public class RecalculoService {
                         "Navegación " + navegacionId + " no encontrada o no accesible"));
 
         boolean desvio;
+        GeoRuta.ProyeccionRuta proyManual;
         synchronized (sesion) {
             desvio = detectorDesvio.procesar(sesion.estadoDesvio(), lat, lng);
+            double[][] pts = GeoRuta.polilínea(sesion.aristasRuta());
+            proyManual = GeoRuta.proyectar(lat, lng, pts, sesion.estadoDesvio().indicePunto());
         }
 
         SnapshotEventos snapshot = registroEventos.instantanea();
@@ -216,7 +226,8 @@ public class RecalculoService {
         DecisionConMetadatos decision = new DecisionConMetadatos(
                 Accion.RECALCULAR_VIGENTE, false, null, POLITICA_MANUAL, 0L);
 
-        return ejecutarYRegistrar(sesion, snapshot, aledanos, estado, decision, lat, lng, tInicio);
+        return ejecutarYRegistrar(sesion, snapshot, aledanos, estado, decision, lat, lng, tInicio,
+                proyManual.distanciaM(), proyManual.distanciaM() > props.umbralDesvioM());
     }
 
     /**
@@ -226,7 +237,8 @@ public class RecalculoService {
     private ResultadoPosicion ejecutarYRegistrar(SesionNavegacion sesion, SnapshotEventos snapshot,
                                                  List<EventoVial> aledanos, EstadoRecalculo estado,
                                                  DecisionConMetadatos decision,
-                                                 double lat, double lng, long tInicio) {
+                                                 double lat, double lng, long tInicio,
+                                                 double distanciaARutaM, boolean desvioInstante) {
         // ----- Paso 5: ejecutar acción -----
         long tInicioCalc = System.currentTimeMillis();
         ResultadoAccion resultado = ejecutarAccion(
@@ -251,7 +263,7 @@ public class RecalculoService {
         }
 
         return ResultadoPosicion.conRecalculo(aledanos, decision, resultado,
-                tCalcMs, estado.disparador());
+                tCalcMs, estado.disparador(), distanciaARutaM, desvioInstante);
     }
 
     // =========================================================================
@@ -733,23 +745,32 @@ public class RecalculoService {
             String mensaje,
             RutaDto nuevaRuta,               // null si MANTENER o sin alternativa
             boolean exito,
-            long tiempoCalculoMs) {
+            long tiempoCalculoMs,
+            double distanciaARutaM,          // distancia proyectada al segmento más cercano
+            boolean desvioInstante) {        // true si dist > umbral en esta muestra (1 sola)
 
         static ResultadoPosicion soloAledanos(List<EventoVial> aledanos) {
             return new ResultadoPosicion(aledanos, false, null, null,
-                    false, null, null, true, 0);
+                    false, null, null, true, 0, 0.0, false);
+        }
+
+        static ResultadoPosicion soloAledanosConProgreso(List<EventoVial> aledanos,
+                                                          double distM, boolean desvio) {
+            return new ResultadoPosicion(aledanos, false, null, null,
+                    false, null, null, true, 0, distM, desvio);
         }
 
         static ResultadoPosicion conRecalculo(List<EventoVial> aledanos,
                                               DecisionConMetadatos decision,
                                               ResultadoAccion resultado,
                                               long tCalcMs,
-                                              DisparadorRecalculo disparador) {
+                                              DisparadorRecalculo disparador,
+                                              double distM, boolean desvio) {
             return new ResultadoPosicion(
                     aledanos, true, disparador,
                     decision.accion(), decision.usoRespaldo(),
                     resultado.mensaje(), resultado.rutaDto(),
-                    resultado.exito(), tCalcMs);
+                    resultado.exito(), tCalcMs, distM, desvio);
         }
     }
 }

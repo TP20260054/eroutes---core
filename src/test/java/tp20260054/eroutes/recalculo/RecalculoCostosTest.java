@@ -413,6 +413,6 @@ class RecalculoCostosTest {
                 new ExtremoRutaDto(c, c, 0), new ExtremoRutaDto(c, c, 0),
                 120.0, 60.0,
                 new MetricasRutaDto(0.3, 0, 0, 0, 5.0),
-                List.of(c), List.of());
+                List.of(c), List.of(), List.of());
     }
 }
