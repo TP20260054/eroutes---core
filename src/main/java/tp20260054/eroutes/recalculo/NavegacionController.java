@@ -22,6 +22,7 @@ import tp20260054.eroutes.navegacion.ConfiguracionNavegacion;
 import tp20260054.eroutes.recalculo.dto.IniciarNavegacionDto;
 import tp20260054.eroutes.recalculo.dto.MuestraPosicionDto;
 import tp20260054.eroutes.recalculo.dto.NavegacionIniciadaDto;
+import tp20260054.eroutes.recalculo.dto.ProgresoDto;
 import tp20260054.eroutes.recalculo.dto.RecalculoDetalleDto;
 import tp20260054.eroutes.recalculo.dto.RecalculoManualDto;
 import tp20260054.eroutes.recalculo.dto.RespuestaPosicionDto;
@@ -36,6 +37,7 @@ public class NavegacionController {
     private final NavegacionService navService;
     private final RecalculoService recalculoService;
     private final RecalculoProperties props;
+    private final ProgresoService progresoService;
 
     // =========================================================================
     // POST /api/v1/navigations
@@ -97,7 +99,31 @@ public class NavegacionController {
                         resultado.tiempoCalculoMs())
                 : null;
 
-        return new RespuestaPosicionDto(aledanos, detalle);
+        // Ruta vigente post-recálculo (si hubo) o la de inicio de navegación
+        var sesionOpt = navService.obtenerSesion(id, usuarioId);
+        ProgresoDto progreso = sesionOpt.map(sesion -> {
+            double distTotal = sesion.aristasRuta().stream()
+                    .mapToDouble(a -> a.longitudM()).sum();
+            double tiempoTotal = navService.obtenerTiempoEstimado(id);
+            var instrucciones = resultado.nuevaRuta() != null
+                    ? resultado.nuevaRuta().instrucciones()
+                    : navService.obtenerInstrucciones(id);
+            return progresoService.calcular(sesion, resultado.desvioInstante(),
+                    resultado.distanciaARutaM(), instrucciones,
+                    tiempoTotal, distTotal).orElse(null);
+        }).orElse(null);
+
+        return new RespuestaPosicionDto(aledanos, detalle, progreso);
+    }
+
+    @PostMapping("/{id}/finish")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Operation(summary = "Finalizar una sesión de navegación")
+    public void finish(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id) {
+        Long usuarioId = Long.parseLong(jwt.getSubject());
+        navService.finalizar(id, usuarioId);
     }
 
     // =========================================================================

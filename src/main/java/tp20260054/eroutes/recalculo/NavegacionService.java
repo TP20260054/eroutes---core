@@ -246,4 +246,52 @@ public class NavegacionService {
         n.put("cruce",      pesos.cruce());
         return n;
     }
+
+    // =========================================================================
+    // Métodos auxiliares para el controlador
+    // =========================================================================
+
+    public java.util.Optional<SesionNavegacion> obtenerSesion(long navegacionId, long usuarioId) {
+        return sesionStore.obtener(navegacionId, usuarioId);
+    }
+
+    /** Tiempo estimado total de la ruta vigente; 0 si no hay navegación en BD. */
+    public double obtenerTiempoEstimado(long navegacionId) {
+        return navegacionRepo.findById(navegacionId)
+                .map(Navegacion::getTiempoEstimadoS)
+                .orElse(0.0);
+    }
+
+    /** Instrucciones de la ruta guardada en la BD; null si no hay ruta. */
+    public java.util.List<tp20260054.eroutes.routing.instrucciones.InstruccionDto> obtenerInstrucciones(
+            long navegacionId) {
+        // Las instrucciones no se persisten; se recalculan desde la sesión en memoria.
+        // Sin RutaDto guardada, devolvemos null y el progreso usará índice 0.
+        return null;
+    }
+
+    // =========================================================================
+    // Finalización de sesión
+    // =========================================================================
+
+    @Transactional
+    public void finalizar(Long navegacionId, Long usuarioId) {
+        // Verificar existencia y pertenencia (misma regla que el resto de endpoints)
+        Navegacion nav = navegacionRepo.findById(navegacionId)
+                .orElseThrow(() -> new NavegacionNoEncontradaException(
+                        "Navegación " + navegacionId + " no encontrada o no accesible"));
+        if (!nav.getUsuarioId().equals(usuarioId)) {
+            throw new NavegacionNoEncontradaException(
+                    "Navegación " + navegacionId + " no encontrada o no accesible");
+        }
+
+        // Idempotente: si ya estaba finalizada, no hacemos nada
+        if (nav.getFinalizadaEn() == null) {
+            nav.setFinalizadaEn(OffsetDateTime.now(ZoneOffset.UTC));
+            navegacionRepo.save(nav);
+        }
+
+        // Eliminar del store en memoria (idempotente por sí mismo)
+        sesionStore.eliminar(navegacionId);
+    }
 }

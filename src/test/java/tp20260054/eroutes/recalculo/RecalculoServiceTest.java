@@ -159,7 +159,7 @@ class RecalculoServiceTest {
                 new ExtremoRutaDto(c, c, 0), new ExtremoRutaDto(c, c, 0),
                 800.0, 100.0,
                 new MetricasRutaDto(0.3, 0, 0, 0, 5.0),
-                List.of(c), List.of());
+                List.of(c), List.of(), List.of());
     }
 
     // =========================================================================
