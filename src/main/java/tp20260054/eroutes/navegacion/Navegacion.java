@@ -73,4 +73,7 @@ public class Navegacion {
     @Column(name = "creado_en", nullable = false, updatable = false,
             columnDefinition = "TIMESTAMPTZ")
     private OffsetDateTime creadoEn;
+
+    @Column(name = "finalizada_en", columnDefinition = "TIMESTAMPTZ")
+    private OffsetDateTime finalizadaEn;
 }

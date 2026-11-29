@@ -146,6 +146,6 @@ class RuteoControllerTest {
                 new ExtremoRutaDto(c, c, 5), new ExtremoRutaDto(c, c, 5),
                 1200.0, 180.0,
                 new MetricasRutaDto(0.3, 0, 0, 0, 10.0),
-                List.of(c), List.of());
+                List.of(c), List.of(), List.of());
     }
 }

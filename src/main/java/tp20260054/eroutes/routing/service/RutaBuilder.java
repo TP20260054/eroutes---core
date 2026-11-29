@@ -7,6 +7,8 @@ import org.springframework.stereotype.Component;
 import tp20260054.eroutes.mapeado.dto.Coordenada;
 import tp20260054.eroutes.routing.algorithm.ResultadoDijkstra;
 import tp20260054.eroutes.routing.costo.CostoMulticriterio;
+import tp20260054.eroutes.routing.instrucciones.CalculadorInstrucciones;
+import tp20260054.eroutes.routing.instrucciones.InstruccionDto;
 import tp20260054.eroutes.routing.dto.ExtremoRutaDto;
 import tp20260054.eroutes.routing.dto.MetricasRutaDto;
 import tp20260054.eroutes.routing.dto.PerfilResumenDto;
@@ -111,11 +113,15 @@ public class RutaBuilder {
         PerfilResumenDto perfilDto = new PerfilResumenDto(
                 perfil.modelo(), perfil.tipo(), perfil.velocidadMaximaKmh());
 
+        List<InstruccionDto> instrucciones = CalculadorInstrucciones.calcular(
+                tramos, coordenadas, Math.round(tiempoSeg * 10.0) / 10.0,
+                Math.round(distanciaTotal * 10.0) / 10.0);
+
         return new RutaDto(criterio, perfilDto,
                 extramoOrigen, extramoDestino,
                 Math.round(distanciaTotal * 10.0) / 10.0,
                 Math.round(tiempoSeg * 10.0) / 10.0,
-                metricas, coordenadas, tramos);
+                metricas, coordenadas, tramos, instrucciones);
     }
 
     private double exposicionBase(String tipoVia) {

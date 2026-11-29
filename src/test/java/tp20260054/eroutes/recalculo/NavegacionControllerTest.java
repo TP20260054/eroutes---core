@@ -64,6 +64,7 @@ class NavegacionControllerTest {
     @MockitoBean RecalculoService recalculoService;
     @MockitoBean RecalculoProperties props;
     @MockitoBean JwtService jwtService;
+    @MockitoBean ProgresoService progresoService;
 
     // =========================================================================
     // Helpers
@@ -76,7 +77,7 @@ class NavegacionControllerTest {
                 new ExtremoRutaDto(c, c, 0), new ExtremoRutaDto(c, c, 0),
                 1200.0, 180.0,
                 new MetricasRutaDto(0.3, 0, 0, 0, 5.0),
-                List.of(c), List.of());
+                List.of(c), List.of(), List.of());
     }
 
     private static final String BODY_INICIAR = """
@@ -215,7 +216,7 @@ class NavegacionControllerTest {
                 .thenReturn(new RecalculoService.ResultadoPosicion(
                         List.of(), true, DisparadorRecalculo.REROUTE,
                         Accion.RECALCULAR_VIGENTE, false,
-                        "Recalculando...", rutaFake(), true, 45L));
+                        "Recalculando...", rutaFake(), true, 45L, 5.0, false));
 
         mockMvc.perform(post("/api/v1/navigations/1/position")
                         .with(jwt().jwt(j -> j.subject("1")))
@@ -305,5 +306,44 @@ class NavegacionControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.exito").value(false))
                 .andExpect(jsonPath("$.nuevaRuta").doesNotExist());
+    }
+
+    // =========================================================================
+    // POST /api/v1/navigations/{id}/finish
+    // =========================================================================
+
+    @Test
+    void finish_sinToken_401() throws Exception {
+        mockMvc.perform(post("/api/v1/navigations/1/finish"))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void finish_exitoso_204() throws Exception {
+        mockMvc.perform(post("/api/v1/navigations/1/finish")
+                        .with(jwt().jwt(j -> j.subject("1"))))
+                .andExpect(status().isNoContent());
+
+        org.mockito.Mockito.verify(navService).finalizar(1L, 1L);
+    }
+
+    @Test
+    void finish_idempotente_204() throws Exception {
+        // Llamar dos veces: ambas deben dar 204
+        for (int i = 0; i < 2; i++) {
+            mockMvc.perform(post("/api/v1/navigations/1/finish")
+                            .with(jwt().jwt(j -> j.subject("1"))))
+                    .andExpect(status().isNoContent());
+        }
+    }
+
+    @Test
+    void finish_ajeno_404() throws Exception {
+        org.mockito.Mockito.doThrow(new NavegacionNoEncontradaException("No encontrada"))
+                .when(navService).finalizar(99L, 1L);
+
+        mockMvc.perform(post("/api/v1/navigations/99/finish")
+                        .with(jwt().jwt(j -> j.subject("1"))))
+                .andExpect(status().isNotFound());
     }
 }
