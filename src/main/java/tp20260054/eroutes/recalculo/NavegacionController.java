@@ -9,6 +9,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -24,6 +25,7 @@ import tp20260054.eroutes.recalculo.dto.MuestraPosicionDto;
 import tp20260054.eroutes.recalculo.dto.NavegacionIniciadaDto;
 import tp20260054.eroutes.recalculo.dto.ProgresoDto;
 import tp20260054.eroutes.recalculo.dto.RecalculoDetalleDto;
+import tp20260054.eroutes.recalculo.dto.RecalculoHistorialDto;
 import tp20260054.eroutes.recalculo.dto.RecalculoManualDto;
 import tp20260054.eroutes.recalculo.dto.RespuestaPosicionDto;
 import tp20260054.eroutes.routing.dto.RutaDto;
@@ -39,6 +41,12 @@ public class NavegacionController {
     private final RecalculoService recalculoService;
     private final RecalculoProperties props;
     private final ProgresoService progresoService;
+
+    /** Tolerancia para timestamps del cliente adelantados respecto del servidor. */
+    static final long MAX_ADELANTO_TIMESTAMP_MS = 5 * 60 * 1000L;
+
+    static final String MENSAJE_MUESTRA_ATRASADA =
+            "Se ignoró la muestra: su timestamp es anterior al de la última muestra recibida";
 
     // =========================================================================
     // POST /api/v1/navigations
@@ -78,10 +86,17 @@ public class NavegacionController {
     public RespuestaPosicionDto posicion(
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable Long id,
-            @Valid @RequestBody MuestraPosicionDto dto) {
+            @RequestBody MuestraPosicionDto dto) { // validación explícita en validarMuestra (mensajes en español)
 
         Long usuarioId = Long.parseLong(jwt.getSubject());
-        validarMuestra(dto);
+        long timestampMs = validarMuestra(dto);
+
+        // Muestra fuera de orden: 200 sin recalcular, con el progreso de la última válida
+        if (navService.esMuestraAtrasada(id, usuarioId, timestampMs)) {
+            ProgresoDto ultimo = navService.obtenerSesion(id, usuarioId)
+                    .map(SesionNavegacion::ultimoProgreso).orElse(null);
+            return new RespuestaPosicionDto(List.of(), null, ultimo);
+        }
 
         RecalculoService.ResultadoPosicion resultado = recalculoService.procesarPosicion(
                 id, usuarioId, dto.lat(), dto.lng(), dto.velocidadKmh());
@@ -118,6 +133,10 @@ public class NavegacionController {
                     dto.lat(),
                     dto.lng()).orElse(null);
         }).orElse(null);
+        if (progreso != null) {
+            ProgresoDto p = progreso;
+            sesionOpt.ifPresent(sesion -> sesion.registrarProgreso(timestampMs, p));
+        }
 
         return new RespuestaPosicionDto(aledanos, detalle, progreso);
     }
@@ -141,22 +160,69 @@ public class NavegacionController {
     public RecalculoManualDto recalculoManual(
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable Long id,
-            @Valid @RequestBody MuestraPosicionDto dto) {
+            @RequestBody MuestraPosicionDto dto) { // validación explícita en validarMuestra (mensajes en español)
 
         Long usuarioId = Long.parseLong(jwt.getSubject());
-        validarMuestra(dto);
+        long timestampMs = validarMuestra(dto);
+        if (navService.esMuestraAtrasada(id, usuarioId, timestampMs)) {
+            return new RecalculoManualDto(false, MENSAJE_MUESTRA_ATRASADA, null);
+        }
         return navService.recalcularManual(id, usuarioId, dto.lat(), dto.lng(), dto.velocidadKmh());
+    }
+
+    // =========================================================================
+    // GET /api/v1/navigations/{id}/recalculos  — historial de decisiones
+    // =========================================================================
+
+    @GetMapping("/{id}/recalculos")
+    @Operation(summary = "Historial de decisiones de recálculo de la navegación (solo el dueño)")
+    public List<RecalculoHistorialDto> historialRecalculos(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id) {
+        Long usuarioId = Long.parseLong(jwt.getSubject());
+        return navService.historialRecalculos(id, usuarioId);
     }
 
     // =========================================================================
     // Helpers
     // =========================================================================
 
-    private void validarMuestra(MuestraPosicionDto dto) {
+    /**
+     * Valida la muestra (además de las anotaciones del DTO) y resuelve su timestamp.
+     *
+     * @return timestamp de la muestra en epoch ms; la hora del servidor si no vino
+     * @throws MuestraInvalidaException si falta un campo, no es finito, está fuera de rango o
+     *         el timestamp está más de 5 minutos en el futuro (→ 400)
+     */
+    private long validarMuestra(MuestraPosicionDto dto) {
         if (dto.lat() == null || dto.lng() == null || dto.velocidadKmh() == null) {
             throw new MuestraInvalidaException(
                     "lat, lng y velocidadKmh son obligatorios");
         }
+        validarRango("lat", dto.lat(), -90.0, 90.0);
+        validarRango("lng", dto.lng(), -180.0, 180.0);
+        validarRango("velocidadKmh", dto.velocidadKmh(), 0.0, 200.0);
+        long ahoraMs = System.currentTimeMillis();
+        if (dto.timestamp() == null) return ahoraMs;
+        if (dto.timestamp() > ahoraMs + MAX_ADELANTO_TIMESTAMP_MS) {
+            throw new MuestraInvalidaException(
+                    "El timestamp de la muestra está más de 5 minutos en el futuro");
+        }
+        return dto.timestamp();
+    }
+
+    private static void validarRango(String campo, double valor, double min, double max) {
+        if (!Double.isFinite(valor)) {
+            throw new MuestraInvalidaException(campo + " debe ser un número finito");
+        }
+        if (valor < min || valor > max) {
+            throw new MuestraInvalidaException(
+                    campo + " debe estar entre " + fmt(min) + " y " + fmt(max));
+        }
+    }
+
+    private static String fmt(double v) {
+        return v == Math.rint(v) ? String.valueOf((long) v) : String.valueOf(v);
     }
 
     private EventoVialDto toEventoDto(EventoVial ev) {

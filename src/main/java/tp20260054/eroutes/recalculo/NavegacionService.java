@@ -16,7 +16,10 @@ import tp20260054.eroutes.navegacion.ConfiguracionNavegacion;
 import tp20260054.eroutes.navegacion.EtiquetaNavegacion;
 import tp20260054.eroutes.navegacion.Navegacion;
 import tp20260054.eroutes.navegacion.NavegacionRepository;
+import tp20260054.eroutes.navegacion.Recalculo;
+import tp20260054.eroutes.navegacion.RecalculoRepository;
 import tp20260054.eroutes.recalculo.dto.NavegacionIniciadaDto;
+import tp20260054.eroutes.recalculo.dto.RecalculoHistorialDto;
 import tp20260054.eroutes.recalculo.dto.RecalculoManualDto;
 import tp20260054.eroutes.routing.algorithm.AStar;
 import tp20260054.eroutes.routing.algorithm.HeuristicaMedible;
@@ -65,6 +68,7 @@ public class NavegacionService {
     private final UsuarioRepository usuarioRepo;
     private final VehiculoRepository vehiculoRepo;
     private final NavegacionRepository navegacionRepo;
+    private final RecalculoRepository recalculoRepo;
     private final GrafoProvider grafoProvider;
     private final ReferenciaRutaService referenciaService;
     private final CostoPresetFactory costoPresetFactory;
@@ -165,7 +169,8 @@ public class NavegacionService {
                 nav.getId(), usuarioId, perfil, config, preset,
                 resultado.aristas());
         sesion.setRutaDto(rutaDto);
-        sesionStore.guardar(sesion);
+        // Límite de sesiones simultáneas por usuario: las más antiguas se cierran también en BD
+        cerrarNavegaciones(sesionStore.guardar(sesion));
 
         return new NavegacionIniciadaDto(nav.getId(), rutaDto, preset, pesosJson, config);
     }
@@ -254,6 +259,56 @@ public class NavegacionService {
 
     public java.util.Optional<SesionNavegacion> obtenerSesion(long navegacionId, long usuarioId) {
         return sesionStore.obtener(navegacionId, usuarioId);
+    }
+
+    /**
+     * Registra el timestamp de una muestra en la sesión y dice si hay que ignorarla.
+     *
+     * @return true si la muestra es anterior a la última aceptada de esa sesión; false si se
+     *         aceptó o si la sesión no existe (el procesamiento posterior responderá 404)
+     */
+    public boolean esMuestraAtrasada(long navegacionId, long usuarioId, long timestampMs) {
+        return sesionStore.obtener(navegacionId, usuarioId)
+                .map(s -> !s.aceptarMuestra(timestampMs))
+                .orElse(false);
+    }
+
+    // =========================================================================
+    // Historial de decisiones de recálculo
+    // =========================================================================
+
+    /**
+     * Recálculos registrados de una navegación, en orden cronológico. Funciona también con la
+     * navegación ya finalizada (se lee de BD, no de la sesión en memoria).
+     *
+     * @throws NavegacionNoEncontradaException si no existe o es de otro usuario (→ 404)
+     */
+    @Transactional(readOnly = true)
+    public java.util.List<RecalculoHistorialDto> historialRecalculos(Long navegacionId, Long usuarioId) {
+        Navegacion nav = navegacionRepo.findById(navegacionId)
+                .filter(n -> n.getUsuarioId().equals(usuarioId))
+                .orElseThrow(() -> new NavegacionNoEncontradaException(
+                        "Navegación " + navegacionId + " no encontrada o no accesible"));
+        return recalculoRepo.findByNavegacionIdOrderByCreadoEnAsc(nav.getId()).stream()
+                .sorted(java.util.Comparator.comparing(Recalculo::getCreadoEn,
+                                java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder()))
+                        .thenComparing(Recalculo::getId,
+                                java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())))
+                .map(RecalculoHistorialDto::de)
+                .toList();
+    }
+
+    /** Marca como finalizadas (si no lo estaban) las navegaciones cuyas sesiones se cerraron. */
+    private void cerrarNavegaciones(java.util.List<Long> ids) {
+        if (ids == null) return;
+        for (Long id : ids) {
+            navegacionRepo.findById(id).ifPresent(n -> {
+                if (n.getFinalizadaEn() == null) {
+                    n.setFinalizadaEn(OffsetDateTime.now(ZoneOffset.UTC));
+                    navegacionRepo.save(n);
+                }
+            });
+        }
     }
 
     /** Tiempo estimado total de la ruta vigente; 0 si no hay navegación en BD. */
