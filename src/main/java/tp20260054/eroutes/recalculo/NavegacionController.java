@@ -26,6 +26,7 @@ import tp20260054.eroutes.recalculo.dto.ProgresoDto;
 import tp20260054.eroutes.recalculo.dto.RecalculoDetalleDto;
 import tp20260054.eroutes.recalculo.dto.RecalculoManualDto;
 import tp20260054.eroutes.recalculo.dto.RespuestaPosicionDto;
+import tp20260054.eroutes.routing.dto.RutaDto;
 
 @RestController
 @RequestMapping("/api/v1/navigations")
@@ -102,15 +103,20 @@ public class NavegacionController {
         // Ruta vigente post-recálculo (si hubo) o la de inicio de navegación
         var sesionOpt = navService.obtenerSesion(id, usuarioId);
         ProgresoDto progreso = sesionOpt.map(sesion -> {
-            double distTotal = sesion.aristasRuta().stream()
-                    .mapToDouble(a -> a.longitudM()).sum();
-            double tiempoTotal = navService.obtenerTiempoEstimado(id);
-            var instrucciones = resultado.nuevaRuta() != null
-                    ? resultado.nuevaRuta().instrucciones()
-                    : navService.obtenerInstrucciones(id);
-            return progresoService.calcular(sesion, resultado.desvioInstante(),
-                    resultado.distanciaARutaM(), instrucciones,
-                    tiempoTotal, distTotal).orElse(null);
+            RutaDto rutaVigente = resultado.nuevaRuta() != null
+                    ? resultado.nuevaRuta()
+                    : sesion.rutaDto();
+            if (rutaVigente == null) return null;
+            return progresoService.calcular(
+                    sesion,
+                    resultado.desvioInstante(),
+                    resultado.distanciaARutaM(),
+                    rutaVigente.instrucciones(),
+                    rutaVigente.tiempoEstimadoS(),
+                    rutaVigente.distanciaM(),
+                    rutaVigente.coordenadas(),
+                    dto.lat(),
+                    dto.lng()).orElse(null);
         }).orElse(null);
 
         return new RespuestaPosicionDto(aledanos, detalle, progreso);
