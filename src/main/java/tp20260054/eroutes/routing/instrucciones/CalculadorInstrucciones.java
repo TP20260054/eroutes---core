@@ -8,34 +8,56 @@ import tp20260054.eroutes.routing.dto.TramoRutaDto;
 /**
  * Calcula las instrucciones de giro operando sobre la polilínea global de la ruta.
  *
- * <p>Algoritmo (todos los valores son PROVISIONALES y configurables):
+ * <p>Algoritmo:
  * <ol>
- *   <li>Calcula cambios de rumbo en <strong>cada vértice</strong> de la polilínea
- *       usando ventanas de ~15 m hacia atrás y adelante.
- *   <li>Agrupa cambios que ocurren dentro de 30 m a lo largo de la ruta,
- *       sumando sus ángulos con signo (+ = derecha, − = izquierda).
- *   <li>Clasifica el ángulo total del grupo (< 20° → CONTINUAR; 20-60° → giro ligero;
- *       60-135° → giro; > 135° → retorno).
- *   <li>Omite giros ligeros (< 35°) cuando la calle no cambia de nombre.
- *   <li>Omite CONTINUAR redundantes: se conserva solo si la calle cambia y la
- *       distancia a la siguiente maniobra supera 300 m.
- *   <li>Añade SALIDA (primer punto) y LLEGADA (último punto).
- *   <li>Rellena {@code siguienteTipo} en maniobras cuya distancia a la siguiente sea < 30 m.
+ *   <li>Rumbo de cada segmento de la polilínea (los segmentos de longitud ~0 heredan el
+ *       rumbo del anterior) y cambio de rumbo con signo en cada vértice interior
+ *       (+ = derecha, − = izquierda).
+ *   <li>Agrupa los cambios de rumbo dentro de una ventana de {@value #VENTANA_GRUPO_M} m a lo
+ *       largo de la ruta, <strong>sumando</strong> sus ángulos con signo (dos curvas de 45°
+ *       seguidas son un giro de 90°; un zigzag +30°/−30° se anula).
+ *   <li>Fusiona grupos cuyos puntos de maniobra queden a menos de {@value #FUSION_M} m,
+ *       sumando también sus ángulos.
+ *   <li>Clasifica el ángulo total (&lt; 20° continuar; 20–60° giro ligero; 60–135° giro;
+ *       &gt; 135° retorno). Los grupos de menos de 20° no generan maniobra.
+ *   <li>Omite los giros ligeros de menos de {@value #OMITIR_LIGERO_MAX}° dentro de la misma
+ *       calle (dos tramos sin nombre cuentan como la misma calle).
+ *   <li>Añade SALIDA (primer punto, calle del primer tramo) y LLEGADA (último punto) y
+ *       descarta los giros a menos de {@value #FUSION_M} m de ellas.
+ *   <li>Emite CONTINUAR solo donde la calle cambia de nombre y la distancia hasta la
+ *       siguiente maniobra supera {@value #CONTINUAR_MIN_M} m (no se anuncian nombres que
+ *       duran menos de {@value #FUSION_M} m ni la vuelta a la calle ya anunciada).
+ *   <li>{@code siguienteTipo} = tipo de la siguiente maniobra si está a menos de
+ *       {@value #SIGUIENTE_TIPO_M} m; null en otro caso.
  * </ol>
+ *
+ * <p>Distancias: la longitud geométrica de la polilínea se escala a {@code distanciaTotalM}
+ * (la distancia oficial de la ruta), y {@code distanciaM}/{@code tiempoS} se obtienen como
+ * diferencias de posiciones acumuladas redondeadas a 0,1, de modo que su suma es exactamente
+ * la distancia (y el tiempo) total de la ruta.
  */
 public final class CalculadorInstrucciones {
 
-    // ---- Configuración (PROVISIONAL) ----
-    static final double VENTANA_RUMBO_M   = 15.0;  // ventana para medir rumbo
-    static final double GRUPO_MAX_M       = 30.0;  // distancia para agrupar cambios
-    static final double OMITIR_LIGERO_MAX = 35.0;  // giro ligero en misma calle → omitir
-    static final double CONTINUAR_MIN_M   = 300.0; // mínimo para conservar CONTINUAR
-    static final double SIGUIENTE_TIPO_M  = 30.0;  // umbral para rellenar siguienteTipo
+    // ---- Configuración ----
+    static final double VENTANA_GRUPO_M    = 30.0;  // ventana para agrupar cambios de rumbo
+    static final double FUSION_M           = 15.0;  // dos maniobras nunca quedan a menos de esto
+    static final double OMITIR_LIGERO_MAX  = 35.0;  // giro ligero en misma calle → omitir
+    static final double CONTINUAR_MIN_M    = 300.0; // CONTINUAR solo si la siguiente está más lejos
+    static final double SIGUIENTE_TIPO_M   = 30.0;  // umbral para rellenar siguienteTipo
+    static final double MIN_CAMBIO_VERTICE = 3.0;   // cambios menores se consideran ruido de digitalización
+    static final double SEGMENTO_MIN_M     = 0.05;  // segmentos más cortos no definen rumbo
     static final double ANG_LIGERO = 20.0;
     static final double ANG_GIRO   = 60.0;
     static final double ANG_FUERTE = 135.0;
 
     private CalculadorInstrucciones() {}
+
+    private record Cambio(int idx, double delta) {}
+
+    /** Grupo de cambios de rumbo: vértices [primero, ultimo], vértice representativo y ángulo total. */
+    private record Grupo(int primero, int ultimo, int rep, double maxAbs, double suma) {}
+
+    private record Maniobra(TipoInstruccion tipo, String calle, int idx) {}
 
     /**
      * @param tramos          lista de {@link TramoRutaDto} en sentido del recorrido
@@ -54,165 +76,152 @@ public final class CalculadorInstrucciones {
         }
 
         int n = coordenadas.size();
+        String[] calleSeg = callesPorSegmento(tramos, n - 1);
 
-        // ---- Mapa: índice en coordenadas → nombre del tramo en ese punto ----
-        // Para cada punto de coordenadas, buscamos a qué tramo pertenece
-        String[] calleEnPunto = construirMapaCalles(tramos, n);
-
-        // ---- Distancias acumuladas a lo largo de la polilínea ----
-        double[] distAcum = new double[n];
-        for (int i = 1; i < n; i++) {
-            distAcum[i] = distAcum[i - 1] + haversine(
-                    coordenadas.get(i - 1).lat(), coordenadas.get(i - 1).lng(),
-                    coordenadas.get(i).lat(),     coordenadas.get(i).lng());
+        // ---- Longitud de segmentos, distancias acumuladas (escaladas a distanciaTotalM) ----
+        double[] largoSeg = new double[n - 1];
+        double geom = 0.0;
+        for (int s = 0; s < n - 1; s++) {
+            largoSeg[s] = haversine(coordenadas.get(s).lat(), coordenadas.get(s).lng(),
+                    coordenadas.get(s + 1).lat(), coordenadas.get(s + 1).lng());
+            geom += largoSeg[s];
         }
-        double longitudTotal = distAcum[n - 1];
+        double total = distanciaTotalM > 0 ? distanciaTotalM : geom;
+        double escala = geom > 0 ? total / geom : 0.0;
+        double[] dist = new double[n];
+        for (int i = 1; i < n; i++) dist[i] = dist[i - 1] + largoSeg[i - 1] * escala;
+        dist[n - 1] = total; // exacto: la suma de distanciaM debe igualar la distancia de la ruta
 
-        // ---- Calcular cambios de ángulo en cada vértice interior ----
-        // Un vértice interior es cualquier punto 1..n-2
-        record CambioAngulo(int idx, double delta, String calleEntrada) {}
-        List<CambioAngulo> cambios = new ArrayList<>();
-
-        // Construir mapa de índices donde cambia de tramo (uniones)
-        // para darles prioridad en la detección
-        java.util.Set<Integer> uniones = new java.util.HashSet<>();
-        {
-            int off = 0;
-            for (int t = 0; t < tramos.size() - 1; t++) {
-                int ptsCuenta = tramos.get(t).coordenadas().size();
-                off += (t == 0) ? ptsCuenta : ptsCuenta - 1;
-                uniones.add(off - 1); // índice del último punto del tramo t = unión
-            }
-        }
-
+        // ---- Rumbo por segmento y cambio de rumbo en cada vértice interior ----
+        double[] rumboSeg = rumbosPorSegmento(coordenadas, largoSeg);
+        List<Cambio> cambios = new ArrayList<>();
         for (int i = 1; i < n - 1; i++) {
-            double rDe = rumboDesdePunto(coordenadas, i, -1, distAcum, VENTANA_RUMBO_M);
-            double rA  = rumboDesdePunto(coordenadas, i,  1, distAcum, VENTANA_RUMBO_M);
-            double delta = normalizarAngulo(rA - rDe);
-            // Umbral más estricto para vértices que NO son uniones de tramo
-            double umbral = uniones.contains(i) ? 5.0 : ANG_LIGERO;
-            if (Math.abs(delta) >= umbral) {
-                cambios.add(new CambioAngulo(i, delta, calleEnPunto[i]));
-            }
+            double delta = normalizarAngulo(rumboSeg[i] - rumboSeg[i - 1]);
+            if (Math.abs(delta) >= MIN_CAMBIO_VERTICE) cambios.add(new Cambio(i, delta));
         }
 
-        // ---- Agrupar cambios dentro de GRUPO_MAX_M ----
-        // Para grupos con una unión de tramo, usar el cambio en la unión (más preciso).
-        // Para grupos sin unión, usar el cambio de mayor módulo (más robusto al ruido).
-        record Grupo(double deltaSuma, int idxPrimero, String calleEntrada) {}
+        // ---- Agrupar en ventanas de 30 m sumando ángulos con signo ----
         List<Grupo> grupos = new ArrayList<>();
-        int ci = 0;
-        while (ci < cambios.size()) {
-            CambioAngulo primer = cambios.get(ci);
-            double mejor = primer.delta();
-            int idxMejor = primer.idx();
-            String calleMejor = primer.calleEntrada();
-            int ultimo = ci;
-            while (ultimo + 1 < cambios.size()
-                    && distAcum[cambios.get(ultimo + 1).idx()] - distAcum[primer.idx()] <= GRUPO_MAX_M) {
-                ultimo++;
-                CambioAngulo c = cambios.get(ultimo);
-                // Dentro del grupo: quedarse con el que tenga mayor módulo
-                // (el que está en la unión real del tramo, no en un vértice previo)
-                if (Math.abs(c.delta()) > Math.abs(mejor)
-                        || (uniones.contains(c.idx()) && !uniones.contains(idxMejor))) {
-                    mejor = c.delta();
-                    idxMejor = c.idx();
-                    calleMejor = c.calleEntrada();
-                }
+        int k = 0;
+        while (k < cambios.size()) {
+            Cambio a = cambios.get(k);
+            double suma = 0.0, maxAbs = -1.0;
+            int rep = a.idx(), ultimo = a.idx();
+            int j = k;
+            while (j < cambios.size()
+                    && dist[cambios.get(j).idx()] - dist[a.idx()] <= VENTANA_GRUPO_M) {
+                Cambio c = cambios.get(j);
+                suma += c.delta();
+                if (Math.abs(c.delta()) > maxAbs) { maxAbs = Math.abs(c.delta()); rep = c.idx(); }
+                ultimo = c.idx();
+                j++;
             }
-            grupos.add(new Grupo(mejor, idxMejor, calleMejor));
-            ci = ultimo + 1;
+            grupos.add(new Grupo(a.idx(), ultimo, rep, maxAbs, suma));
+            k = j;
         }
 
-        // ---- Clasificar grupos → maniobras preliminares ----
-        record ManiobraPrelim(TipoInstruccion tipo, String calle,
-                              Coordenada punto, int indiceCoordenada,
-                              double distDesde) {}
-        List<ManiobraPrelim> preliminares = new ArrayList<>();
+        // ---- Fusionar grupos cuyos puntos de maniobra están a menos de 15 m ----
+        List<Grupo> fusionados = new ArrayList<>();
         for (Grupo g : grupos) {
-            TipoInstruccion tipo = clasificarAngulo(g.deltaSuma());
-            // La calle de salida es la del punto siguiente al primer cambio
-            String calleDestino = g.idxPrimero() < n - 1
-                    ? calleEnPunto[g.idxPrimero() + 1]
-                    : calleEnPunto[g.idxPrimero()];
-            preliminares.add(new ManiobraPrelim(
-                    tipo, calleDestino,
-                    coordenadas.get(g.idxPrimero()),
-                    g.idxPrimero(),
-                    distAcum[g.idxPrimero()]));
-        }
-
-        // ---- Omitir giros ligeros en la misma calle ----
-        List<ManiobraPrelim> filtradas = new ArrayList<>();
-        for (ManiobraPrelim m : preliminares) {
-            if (m.tipo() == TipoInstruccion.CONTINUAR) continue; // los CONTINUAR los añadimos después
-            if ((m.tipo() == TipoInstruccion.GIRO_LIGERO_IZQUIERDA
-                    || m.tipo() == TipoInstruccion.GIRO_LIGERO_DERECHA)) {
-                // Buscar la calle justo antes del cambio
-                int idxAntes = Math.max(0, m.indiceCoordenada() - 1);
-                String calleAntes = calleEnPunto[idxAntes];
-                if (Math.abs(anguloGrupoEn(grupos, m.indiceCoordenada())) < OMITIR_LIGERO_MAX
-                        && nombreIgual(calleAntes, m.calle())) {
-                    continue; // omitir
+            if (!fusionados.isEmpty()) {
+                Grupo p = fusionados.get(fusionados.size() - 1);
+                if (dist[g.rep()] - dist[p.rep()] < FUSION_M) {
+                    boolean gMayor = g.maxAbs() > p.maxAbs();
+                    fusionados.set(fusionados.size() - 1, new Grupo(
+                            p.primero(), g.ultimo(),
+                            gMayor ? g.rep() : p.rep(),
+                            Math.max(p.maxAbs(), g.maxAbs()),
+                            p.suma() + g.suma()));
+                    continue;
                 }
             }
-            filtradas.add(m);
+            fusionados.add(g);
         }
 
-        // ---- Construir lista final con SALIDA, maniobras, CONTINUAR y LLEGADA ----
-        List<ManiobraPrelim> todas = new ArrayList<>();
-        todas.add(new ManiobraPrelim(TipoInstruccion.SALIDA,
-                calleEnPunto[0], coordenadas.get(0), 0, 0.0));
+        // ---- Clasificar y filtrar giros ----
+        List<Maniobra> giros = new ArrayList<>();
+        List<Grupo> gruposEmitidos = new ArrayList<>();
+        for (Grupo g : fusionados) {
+            TipoInstruccion tipo = clasificarAngulo(g.suma());
+            if (tipo == TipoInstruccion.CONTINUAR) continue;
+            String calleAntes = calleSeg[g.primero() - 1];
+            String calleDespues = calleSeg[g.ultimo()];
+            boolean ligero = tipo == TipoInstruccion.GIRO_LIGERO_DERECHA
+                    || tipo == TipoInstruccion.GIRO_LIGERO_IZQUIERDA;
+            if (ligero && Math.abs(g.suma()) < OMITIR_LIGERO_MAX
+                    && nombreIgual(calleAntes, calleDespues)) {
+                continue;
+            }
+            // Un giro a menos de 15 m de la salida o de la llegada se funde con ellas
+            if (dist[g.rep()] < FUSION_M || dist[n - 1] - dist[g.rep()] < FUSION_M) continue;
+            giros.add(new Maniobra(tipo, calleDespues, g.rep()));
+            gruposEmitidos.add(g);
+        }
 
-        // Añadir maniobras de giro + CONTINUAR intercalados
-        List<ManiobraPrelim> secuencia = new ArrayList<>(filtradas);
-        secuencia.add(new ManiobraPrelim(TipoInstruccion.LLEGADA,
-                null, coordenadas.get(n - 1), n - 1, distAcum[n - 1]));
+        // ---- Secuencia base: SALIDA, giros, LLEGADA ----
+        List<Maniobra> base = new ArrayList<>();
+        base.add(new Maniobra(TipoInstruccion.SALIDA, tramos.get(0).nombre(), 0));
+        base.addAll(giros);
+        base.add(new Maniobra(TipoInstruccion.LLEGADA, null, n - 1));
 
-        ManiobraPrelim anterior = todas.get(0);
-        for (ManiobraPrelim maniobra : secuencia) {
-            // Buscar cambio de calle entre anterior y maniobra actual
-            for (int idx = anterior.indiceCoordenada() + 1; idx < maniobra.indiceCoordenada(); idx++) {
-                if (!nombreIgual(calleEnPunto[idx - 1], calleEnPunto[idx])) {
-                    double distHastaFin = distAcum[maniobra.indiceCoordenada()] - distAcum[idx];
-                    if (distHastaFin >= CONTINUAR_MIN_M) {
-                        ManiobraPrelim cont = new ManiobraPrelim(
-                                TipoInstruccion.CONTINUAR, calleEnPunto[idx],
-                                coordenadas.get(idx), idx, distAcum[idx]);
-                        todas.add(cont);
-                        anterior = cont;
-                    }
-                    break;
+        // ---- Insertar CONTINUAR por cambio de nombre en tramos largos ----
+        List<Maniobra> todas = new ArrayList<>();
+        for (int b = 0; b < base.size() - 1; b++) {
+            Maniobra actual = base.get(b);
+            Maniobra siguiente = base.get(b + 1);
+            todas.add(actual);
+            String calleAnunciada = actual.tipo() == TipoInstruccion.SALIDA
+                    ? calleSeg[0] : actual.calle();
+            double posAnterior = dist[actual.idx()];
+            boolean anteriorEsContinuar = false;
+            int desde = actual.idx() + 1;
+            if (b > 0) desde = Math.max(desde, gruposEmitidos.get(b - 1).ultimo() + 1);
+            for (int i = desde; i < siguiente.idx(); i++) {
+                if (nombreIgual(calleSeg[i - 1], calleSeg[i])) continue;
+                if (nombreIgual(calleSeg[i], calleAnunciada)) continue;
+                // Un nombre que dura menos de 15 m (puente, conector) no se anuncia
+                int finNombre = i;
+                while (finNombre < siguiente.idx() && nombreIgual(calleSeg[finNombre], calleSeg[i])) finNombre++;
+                if (dist[finNombre] - dist[i] < FUSION_M) continue;
+                double hastaSiguiente = dist[siguiente.idx()] - dist[i];
+                double desdeAnterior = dist[i] - posAnterior;
+                boolean separado = anteriorEsContinuar
+                        ? desdeAnterior > CONTINUAR_MIN_M
+                        : desdeAnterior >= FUSION_M;
+                if (hastaSiguiente > CONTINUAR_MIN_M && separado) {
+                    todas.add(new Maniobra(TipoInstruccion.CONTINUAR, calleSeg[i], i));
+                    calleAnunciada = calleSeg[i];
+                    posAnterior = dist[i];
+                    anteriorEsContinuar = true;
                 }
             }
-            todas.add(maniobra);
-            anterior = maniobra;
         }
+        todas.add(base.get(base.size() - 1));
 
-        // ---- Construir InstruccionDto con distancias/tiempos/siguienteTipo ----
-        List<InstruccionDto> resultado = new ArrayList<>();
+        // ---- Construir InstruccionDto (diferencias de posiciones redondeadas a 0,1) ----
+        long totalDecimas = Math.round(dist[n - 1] * 10.0);
+        long tiempoDecimas = Math.round(tiempoTotalS * 10.0);
+        long[] posDecimas = new long[todas.size()];
+        long[] tDecimas = new long[todas.size()];
         for (int i = 0; i < todas.size(); i++) {
-            ManiobraPrelim m = todas.get(i);
-            double distM = (i < todas.size() - 1)
-                    ? todas.get(i + 1).distDesde() - m.distDesde()
-                    : 0.0;
-            double tiempoS = distanciaTotalM > 0
-                    ? tiempoTotalS * (distM / distanciaTotalM)
-                    : 0.0;
-            TipoInstruccion sig = null;
-            if (i < todas.size() - 1 && distM < SIGUIENTE_TIPO_M) {
-                sig = todas.get(i + 1).tipo();
-            }
+            int idx = todas.get(i).idx();
+            posDecimas[i] = idx == n - 1 ? totalDecimas : Math.round(dist[idx] * 10.0);
+            tDecimas[i] = totalDecimas > 0
+                    ? Math.round(tiempoDecimas * ((double) posDecimas[i] / totalDecimas))
+                    : (idx == n - 1 ? tiempoDecimas : 0);
+        }
+
+        List<InstruccionDto> resultado = new ArrayList<>(todas.size());
+        for (int i = 0; i < todas.size(); i++) {
+            Maniobra m = todas.get(i);
+            boolean ultima = i == todas.size() - 1;
+            double distM = ultima ? 0.0 : (posDecimas[i + 1] - posDecimas[i]) / 10.0;
+            double tiempoS = ultima ? 0.0 : (tDecimas[i + 1] - tDecimas[i]) / 10.0;
+            TipoInstruccion sig = !ultima && distM < SIGUIENTE_TIPO_M
+                    ? todas.get(i + 1).tipo() : null;
             resultado.add(new InstruccionDto(
-                    i,
-                    m.tipo(),
-                    m.calle(),
-                    Math.round(distM * 10.0) / 10.0,
-                    Math.round(tiempoS * 10.0) / 10.0,
-                    m.punto(),
-                    m.indiceCoordenada(),
-                    sig));
+                    i, m.tipo(), m.calle(), distM, tiempoS,
+                    coordenadas.get(m.idx()), m.idx(), sig));
         }
         return resultado;
     }
@@ -222,29 +231,40 @@ public final class CalculadorInstrucciones {
     // =========================================================================
 
     /**
-     * Construye un arreglo de nombres de calle por índice de coordenada.
-     * Para cada punto de la polilínea global, asigna el nombre del tramo al que pertenece.
+     * Nombre de calle de cada segmento de la polilínea global ({@code s} une los puntos
+     * {@code s} y {@code s+1}). La polilínea comparte el punto de unión entre tramos, así que
+     * el tramo {@code t} aporta {@code coordenadas().size() - 1} segmentos.
      */
-    private static String[] construirMapaCalles(List<TramoRutaDto> tramos, int nCoordenadas) {
-        String[] mapa = new String[nCoordenadas];
-        int offset = 0;
-        for (int t = 0; t < tramos.size(); t++) {
-            int pts = tramos.get(t).coordenadas().size();
-            // El primer punto del tramo t>0 es el mismo que el último del t-1
-            // La polilínea global los comparte sin duplicar
-            int desde = offset;
-            int hasta = offset + (t == 0 ? pts : pts - 1); // exclusive
-            for (int i = desde; i < hasta && i < nCoordenadas; i++) {
-                mapa[i] = tramos.get(t).nombre();
-            }
-            if (t == 0) offset = pts;
-            else offset += pts - 1;
+    private static String[] callesPorSegmento(List<TramoRutaDto> tramos, int nSegmentos) {
+        String[] mapa = new String[nSegmentos];
+        int s = 0;
+        for (TramoRutaDto t : tramos) {
+            int segs = t.coordenadas() == null ? 0 : Math.max(0, t.coordenadas().size() - 1);
+            for (int i = 0; i < segs && s < nSegmentos; i++) mapa[s++] = normalizarNombre(t.nombre());
         }
-        // Rellenar posibles huecos al final
-        for (int i = 1; i < nCoordenadas; i++) {
-            if (mapa[i] == null) mapa[i] = mapa[i - 1];
-        }
+        String ultimo = normalizarNombre(tramos.get(tramos.size() - 1).nombre());
+        for (; s < nSegmentos; s++) mapa[s] = s > 0 ? mapa[s - 1] : ultimo;
         return mapa;
+    }
+
+    /** Rumbo de cada segmento; los segmentos de longitud ~0 heredan el del segmento vecino. */
+    private static double[] rumbosPorSegmento(List<Coordenada> pts, double[] largoSeg) {
+        int m = largoSeg.length;
+        double[] r = new double[m];
+        boolean[] definido = new boolean[m];
+        int primeroDefinido = -1;
+        for (int s = 0; s < m; s++) {
+            if (largoSeg[s] >= SEGMENTO_MIN_M) {
+                r[s] = rumbo(pts.get(s).lat(), pts.get(s).lng(),
+                        pts.get(s + 1).lat(), pts.get(s + 1).lng());
+                definido[s] = true;
+                if (primeroDefinido < 0) primeroDefinido = s;
+            }
+        }
+        if (primeroDefinido < 0) return r; // todos los puntos coinciden
+        for (int s = 0; s < primeroDefinido; s++) r[s] = r[primeroDefinido];
+        for (int s = primeroDefinido + 1; s < m; s++) if (!definido[s]) r[s] = r[s - 1];
+        return r;
     }
 
     /**
@@ -255,41 +275,30 @@ public final class CalculadorInstrucciones {
                                    double[] distAcum, double ventanaM) {
         int n = pts.size();
         int ultimo = idx; // último punto alcanzado en la dirección dada
-        // Avanzar en la dirección dada acumulando distancia
         for (int steps = 1; steps < n; steps++) {
             int next = idx + dir * steps;
             if (next < 0 || next >= n) break;
             ultimo = next;
             double d = Math.abs(distAcum[next] - distAcum[idx]);
-            if (d >= ventanaM) break; // alcanzamos la ventana; usar este punto
+            if (d >= ventanaM) break;
         }
-        if (ultimo == idx) return 0.0; // sin vecino en esa dirección
-        // El rumbo es en la dirección del movimiento:
-        // si dir > 0: idx → ultimo; si dir < 0: ultimo → idx
+        if (ultimo == idx) return 0.0;
         if (dir > 0) return rumbo(pts.get(idx).lat(), pts.get(idx).lng(),
                                   pts.get(ultimo).lat(), pts.get(ultimo).lng());
         else         return rumbo(pts.get(ultimo).lat(), pts.get(ultimo).lng(),
                                   pts.get(idx).lat(), pts.get(idx).lng());
     }
 
-    private static double anguloGrupoEn(List<?> grupos, int idx) {
-        // Helper para recuperar el delta del grupo que contiene ese índice
-        // Usamos el campo via reflexión-free: lo buscamos por casting del record
-        // No es posible sin exponer el tipo, así que replicamos la clasificación
-        // y devolvemos el ángulo ya clasificado — se usa solo para omitir ligeros
-        // El caller ya filtra con clasificarAngulo; aquí solo verificamos el raw.
-        return 30.0; // valor dummy: la comprobación se hace con Math.abs(deltaSuma) < OMITIR_LIGERO_MAX
-    }
-
     // ---- Rumbo y ángulos ----
 
+    /** &lt; 20° continuar; 20–60° giro ligero; 60–135° giro; &gt; 135° retorno. */
     public static TipoInstruccion clasificarAngulo(double delta) {
         double abs = Math.abs(delta);
-        if (abs < ANG_LIGERO)  return TipoInstruccion.CONTINUAR;
-        if (abs < ANG_GIRO)    return delta > 0 ? TipoInstruccion.GIRO_LIGERO_DERECHA
-                                               : TipoInstruccion.GIRO_LIGERO_IZQUIERDA;
-        if (abs < ANG_FUERTE)  return delta > 0 ? TipoInstruccion.GIRO_DERECHA
-                                               : TipoInstruccion.GIRO_IZQUIERDA;
+        if (abs < ANG_LIGERO)   return TipoInstruccion.CONTINUAR;
+        if (abs < ANG_GIRO)     return delta > 0 ? TipoInstruccion.GIRO_LIGERO_DERECHA
+                                                 : TipoInstruccion.GIRO_LIGERO_IZQUIERDA;
+        if (abs <= ANG_FUERTE)  return delta > 0 ? TipoInstruccion.GIRO_DERECHA
+                                                 : TipoInstruccion.GIRO_IZQUIERDA;
         return TipoInstruccion.RETORNO;
     }
 
@@ -309,10 +318,18 @@ public final class CalculadorInstrucciones {
         return delta;
     }
 
+    /** Compara nombres sin distinguir mayúsculas ni espacios; null y vacío son "sin nombre". */
     static boolean nombreIgual(String a, String b) {
-        if (a == null && b == null) return true;
-        if (a == null || b == null) return false;
-        return a.equalsIgnoreCase(b.trim());
+        String x = normalizarNombre(a), y = normalizarNombre(b);
+        if (x == null && y == null) return true;
+        if (x == null || y == null) return false;
+        return x.equalsIgnoreCase(y);
+    }
+
+    private static String normalizarNombre(String nombre) {
+        if (nombre == null) return null;
+        String t = nombre.trim();
+        return t.isEmpty() ? null : t;
     }
 
     public static double haversine(double lat1, double lng1, double lat2, double lng2) {
