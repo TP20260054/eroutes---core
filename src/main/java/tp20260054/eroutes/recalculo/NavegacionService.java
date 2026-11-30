@@ -164,6 +164,7 @@ public class NavegacionService {
         SesionNavegacion sesion = new SesionNavegacion(
                 nav.getId(), usuarioId, perfil, config, preset,
                 resultado.aristas());
+        sesion.setRutaDto(rutaDto);
         sesionStore.guardar(sesion);
 
         return new NavegacionIniciadaDto(nav.getId(), rutaDto, preset, pesosJson, config);

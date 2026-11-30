@@ -258,7 +258,7 @@ public class RecalculoService {
 
         // ----- Paso 8: reemplazar ruta si hubo nueva ruta -----
         if (resultado.nuevaRuta() != null) {
-            sesion.reemplazarRuta(resultado.nuevaRuta());
+            sesion.reemplazarRuta(resultado.nuevaRuta(), resultado.rutaDto());
             detectorDesvio.reiniciar(sesion.estadoDesvio());
         }
 
