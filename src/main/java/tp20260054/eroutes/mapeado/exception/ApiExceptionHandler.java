@@ -2,6 +2,7 @@ package tp20260054.eroutes.mapeado.exception;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -41,6 +42,13 @@ public class ApiExceptionHandler {
 	ProblemDetail invalidParameters(Exception exception) {
 		return problem(HttpStatus.BAD_REQUEST, "Parámetros inválidos",
 				"No se pudieron convertir o validar los parámetros de la solicitud");
+	}
+
+	/** JSON mal formado o con valores no representables (p. ej. NaN o Infinity literales). */
+	@ExceptionHandler(HttpMessageNotReadableException.class)
+	ProblemDetail cuerpoIlegible(HttpMessageNotReadableException exception) {
+		return problem(HttpStatus.BAD_REQUEST, "Cuerpo inválido",
+				"El cuerpo de la solicitud no es un JSON válido o tiene valores no numéricos");
 	}
 
 	@ExceptionHandler(ContrasenaIncorrectaException.class)
